@@ -697,7 +697,13 @@ The quick brown fox jumps over the lazy dog. Continuous software delivery requir
       assert.strictEqual(row.length, columnCount, `DOCX row has ${row.length} cells (${row.join(' | ')})`);
     }
 
-    const mixedCell = dataTable.rows[1][1];
+    const mixedRow = dataTable.rows.find(row => row.some(cell => cell.includes('Escaped and coded pipes')));
+    assert.ok(mixedRow, `DOCX row with escaped and coded pipes missing: ${JSON.stringify(dataTable.rows)}`);
+    assert.ok(
+      !dataTable.rows.some(row => row.length > 0 && row.every(cell => /^:?-+:?$/.test(cell.trim()))),
+      'DOCX rendered the markdown delimiter row as cells'
+    );
+    const mixedCell = mixedRow[1];
     assert.ok(mixedCell.includes('left | right'), `DOCX escaped pipe did not render as "|": ${mixedCell}`);
     assert.ok(!mixedCell.includes('\\'), `DOCX escaped pipe still has a backslash: ${mixedCell}`);
     assert.ok(mixedCell.includes('a | b'), `DOCX pipe inside inline code left the cell: ${mixedCell}`);

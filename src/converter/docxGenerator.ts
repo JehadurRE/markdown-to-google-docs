@@ -242,7 +242,7 @@ export class DocxGenerator {
   }
 
   private buildBody(markdown: string, children: (Paragraph | Table)[]): void {
-    const lines = markdown.split('\n');
+    const lines = markdown.split(/\r?\n/);
     let inCodeBlock = false;
     let codeBlockLines: string[] = [];
     let inTable = false;
@@ -807,9 +807,9 @@ export class DocxGenerator {
     const headerTextHex = this.theme.tableHeaderText.replace('#', '');
 
     for (let r = 0; r < markdownRows.length; r++) {
-      const line = markdownRows[r];
+      const line = markdownRows[r].trim();
       // Skip markdown delimiter line (|---|---|)
-      if (line.match(/^\|?\s*[-:]+[-| :]*\|?$/)) {
+      if (/^\|?\s*[-:]+[-| :]*\|?$/.test(line)) {
         continue;
       }
 
