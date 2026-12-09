@@ -20,6 +20,7 @@ import {
 import { ConverterOptions, FrontmatterData, ThemeColors } from './types';
 import { getTheme } from './themes';
 import { MarkdownParser } from './markdownParser';
+import { splitMarkdownTableRow } from './tableCells';
 
 export class DocxGenerator {
   private options: ConverterOptions;
@@ -241,7 +242,7 @@ export class DocxGenerator {
   }
 
   private buildBody(markdown: string, children: (Paragraph | Table)[]): void {
-    const lines = markdown.split('\n');
+    const lines = markdown.split(/\r?\n/);
     let inCodeBlock = false;
     let codeBlockLines: string[] = [];
     let inTable = false;
@@ -254,8 +255,14 @@ export class DocxGenerator {
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i];
 
-      // Code blocks (including Mermaid)
+      // Code blocks (including Mermaid). Close an open table first so a fence
+      // that starts on the next line is not emitted before that table.
       if (line.trim().startsWith('```mermaid')) {
+        if (inTable) {
+          this.addTable(tableRows, children);
+          tableRows = [];
+          inTable = false;
+        }
         const diagramLines: string[] = [];
         let j = i + 1;
         while (j < lines.length && !lines[j].trim().startsWith('```')) {
@@ -266,6 +273,11 @@ export class DocxGenerator {
         this.addDiagramCard(diagramLines.join('\n'), children);
         continue;
       } else if (line.trim().startsWith('```')) {
+        if (!inCodeBlock && inTable) {
+          this.addTable(tableRows, children);
+          tableRows = [];
+          inTable = false;
+        }
         if (inCodeBlock) {
           // Finish code block
           this.addCodeBlock(codeBlockLines.join('\n'), children);
@@ -795,13 +807,13 @@ export class DocxGenerator {
     const headerTextHex = this.theme.tableHeaderText.replace('#', '');
 
     for (let r = 0; r < markdownRows.length; r++) {
-      const line = markdownRows[r];
+      const line = markdownRows[r].trim();
       // Skip markdown delimiter line (|---|---|)
-      if (line.match(/^\|?\s*[-:]+[-| :]*\|?$/)) {
+      if (/^\|?\s*[-:]+[-| :]*\|?$/.test(line)) {
         continue;
       }
 
-      const cells = line.split('|').slice(1, -1).map(c => c.trim());
+      const cells = splitMarkdownTableRow(line);
       const isHeader = r === 0;
 
       const tableCells = cells.map(cellText => {

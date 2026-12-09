@@ -1,12 +1,14 @@
 import * as assert from 'assert';
 import * as path from 'path';
 import * as fs from 'fs';
+import { createRequire } from 'module';
 import { MarkdownParser } from '../converter/markdownParser';
 import { GoogleDocsHtmlGenerator } from '../converter/googleDocsHtmlGenerator';
 import { DocxGenerator } from '../converter/docxGenerator';
 import { PdfGenerator } from '../converter/pdfGenerator';
 import { ALL_THEMES, getTheme } from '../converter/themes';
 import * as mammoth from 'mammoth';
+import JSZip from 'jszip';
 
 export async function runAllTests(): Promise<boolean> {
   let passed = 0;
@@ -585,6 +587,188 @@ The quick brown fox jumps over the lazy dog. Continuous software delivery requir
     assert.ok(fs.existsSync(pdfWorkerPath), 'media/pdf/pdf.worker.min.js missing');
     assert.ok(fs.statSync(pdfJsPath).size > 100000, 'pdf.min.js corrupted');
     assert.ok(fs.statSync(pdfWorkerPath).size > 500000, 'pdf.worker.min.js corrupted');
+  });
+
+  const escapedPipeFixture = fs.readFileSync(
+    path.resolve(__dirname, '../../test/fixtures/escaped-pipe-table-code-block.md'),
+    'utf8'
+  );
+  const codeSample = 'const pattern = a | b;';
+
+  function htmlRows(tableHtml: string): string[][] {
+    const rows: string[][] = [];
+    const rowRe = /<tr\b[^>]*>([\s\S]*?)<\/tr>/gi;
+    let rowMatch: RegExpExecArray | null;
+    while ((rowMatch = rowRe.exec(tableHtml))) {
+      const cells: string[] = [];
+      const cellRe = /<t[dh]\b[^>]*>([\s\S]*?)<\/t[dh]>/gi;
+      let cellMatch: RegExpExecArray | null;
+      while ((cellMatch = cellRe.exec(rowMatch[1]))) {
+        cells.push(cellMatch[1].replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim());
+      }
+      rows.push(cells);
+    }
+    return rows;
+  }
+
+  // Test 30: Escaped pipe + inline-code pipe, then a fenced block (Google Docs HTML)
+  await test('Escaped pipe and inline-code pipe stay in one cell; following fence stays a code block', () => {
+    const theme = getTheme('modern-corporate');
+    const generator = new GoogleDocsHtmlGenerator({
+      theme: 'modern-corporate',
+      includeToc: true,
+      tableZebraStriping: true
+    });
+    const result = generator.convert(escapedPipeFixture);
+    const html = result.clipboardHtml;
+
+    const tableMatch = html.match(/<table class="gdoc-table"[\s\S]*?<\/table>/);
+    assert.ok(tableMatch, 'Google Docs table missing from clipboard HTML');
+    const tableHtml = tableMatch[0];
+    const rows = htmlRows(tableHtml);
+
+    assert.ok(rows.length >= 3, `Expected header plus two body rows, got ${rows.length}`);
+    const columnCount = rows[0].length;
+    assert.strictEqual(columnCount, 2, `Expected 2 columns, got ${columnCount}`);
+    for (const row of rows) {
+      assert.strictEqual(row.length, columnCount, `Row has ${row.length} cells (${row.join(' | ')}), expected ${columnCount}`);
+    }
+
+    const mixedCell = rows[1][1];
+    assert.ok(mixedCell.includes('left | right'), `Escaped pipe did not render as "|": ${mixedCell}`);
+    assert.ok(!mixedCell.includes('\\'), `Escaped pipe still has a backslash: ${mixedCell}`);
+    assert.ok(mixedCell.includes('a | b'), `Pipe inside inline code left the cell: ${mixedCell}`);
+
+    const mixedCellHtml = tableHtml.match(/<td\b[^>]*>[\s\S]*?a \| b[\s\S]*?<\/td>/i);
+    assert.ok(mixedCellHtml, 'Cell HTML does not contain the inline-code pipe');
+    assert.ok(mixedCellHtml[0].includes('<code'), 'Pipe inside inline code is not inside a code span');
+    assert.ok(!tableHtml.includes(codeSample), 'Fenced code block was merged into the table');
+
+    const codeMatch = html.match(/<table class="gdoc-code-block"[\s\S]*?<\/table>/);
+    assert.ok(codeMatch, 'Fenced code block missing gdoc-code-block styling');
+    const codeHtml = codeMatch[0];
+    const codeText = codeHtml.replace(/<[^>]+>/g, '');
+    assert.ok(codeText.includes(codeSample), 'Code block lost its source text');
+    assert.ok(codeText.includes('return pattern;'), 'Code block lost a following line');
+    assert.ok(codeHtml.includes('<pre'), 'Code block is missing its <pre> wrapper');
+    assert.ok(codeHtml.includes(theme.codeFontFamily), 'Code block is missing the theme code font');
+    assert.ok(codeHtml.includes(theme.codeBg), 'Code block is missing the theme code background');
+    assert.ok(codeHtml.includes('>JS<'), 'Code block language badge missing');
+    assert.ok(html.indexOf('gdoc-table') < html.indexOf('gdoc-code-block'), 'Code block was emitted before the table');
+  });
+
+  // Test 31: Same fixture through DOCX generation
+  await test('DOCX table keeps escaped and inline-code pipes, and the following fence is a code block', async () => {
+    const theme = getTheme('modern-corporate');
+    const docxGen = new DocxGenerator({ theme: 'modern-corporate' });
+    const buffer = await docxGen.generateDocx(escapedPipeFixture);
+    const zip = await JSZip.loadAsync(buffer);
+    const documentFile = zip.file('word/document.xml');
+    assert.ok(documentFile, 'DOCX is missing word/document.xml');
+    const xml = await documentFile.async('string');
+
+    const tables: Array<{ rows: string[][]; raw: string; index: number }> = [];
+    const tblRe = /<w:tbl\b[\s\S]*?<\/w:tbl>/g;
+    let tblMatch: RegExpExecArray | null;
+    while ((tblMatch = tblRe.exec(xml))) {
+      const raw = tblMatch[0];
+      const rows: string[][] = [];
+      const trRe = /<w:tr\b[\s\S]*?<\/w:tr>/g;
+      let trMatch: RegExpExecArray | null;
+      while ((trMatch = trRe.exec(raw))) {
+        const cells: string[] = [];
+        const tcRe = /<w:tc\b[\s\S]*?<\/w:tc>/g;
+        let tcMatch: RegExpExecArray | null;
+        while ((tcMatch = tcRe.exec(trMatch[0]))) {
+          const text = [...tcMatch[0].matchAll(/<w:t[^>]*>([^<]*)<\/w:t>/g)].map(part => part[1]).join('');
+          cells.push(text);
+        }
+        rows.push(cells);
+      }
+      tables.push({ rows, raw, index: tblMatch.index });
+    }
+
+    const dataTable = tables.find(table => table.rows.some(row => row.some(cell => cell.includes('Rendered cell'))));
+    assert.ok(dataTable, 'DOCX data table missing');
+    assert.ok(dataTable.rows.length >= 3, `Expected header plus two body rows, got ${dataTable.rows.length}`);
+    const columnCount = dataTable.rows[0].length;
+    assert.strictEqual(columnCount, 2, `Expected 2 columns, got ${columnCount}`);
+    for (const row of dataTable.rows) {
+      assert.strictEqual(row.length, columnCount, `DOCX row has ${row.length} cells (${row.join(' | ')})`);
+    }
+
+    const mixedRow = dataTable.rows.find(row => row.some(cell => cell.includes('Escaped and coded pipes')));
+    assert.ok(mixedRow, `DOCX row with escaped and coded pipes missing: ${JSON.stringify(dataTable.rows)}`);
+    assert.ok(
+      !dataTable.rows.some(row => row.length > 0 && row.every(cell => /^:?-+:?$/.test(cell.trim()))),
+      'DOCX rendered the markdown delimiter row as cells'
+    );
+    const mixedCell = mixedRow[1];
+    assert.ok(mixedCell.includes('left | right'), `DOCX escaped pipe did not render as "|": ${mixedCell}`);
+    assert.ok(!mixedCell.includes('\\'), `DOCX escaped pipe still has a backslash: ${mixedCell}`);
+    assert.ok(mixedCell.includes('a | b'), `DOCX pipe inside inline code left the cell: ${mixedCell}`);
+    assert.ok(!dataTable.rows.some(row => row.some(cell => cell.includes(codeSample))), 'Fenced code was merged into the DOCX table');
+
+    const codeTable = tables.find(table => table.rows.some(row => row.some(cell => cell.includes(codeSample))));
+    assert.ok(codeTable, 'DOCX code block table missing');
+    assert.ok(codeTable.rows.every(row => row.length === 1), 'Code block was split into multiple cells');
+    const codeCell = codeTable.raw;
+    assert.ok(codeCell.includes('Consolas'), 'DOCX code block is missing the Consolas code font');
+    assert.ok(codeCell.includes(theme.codeBg.replace('#', '')), 'DOCX code block is missing the theme code background');
+    assert.ok(codeCell.includes(theme.codeText.replace('#', '')), 'DOCX code block is missing the theme code text color');
+    assert.ok(dataTable.index < codeTable.index, 'DOCX code block was emitted before the table');
+  });
+
+  // Test 32: PDF uses the same HTML, so the printed text must keep the cell and the code block
+  await test('PDF text keeps the escaped pipe, the inline-code pipe, and the following code block', async () => {
+    const tempPdf = path.join(__dirname, '../../test-escaped-pipe.pdf');
+    try {
+      const pdfGen = new PdfGenerator({ theme: 'modern-corporate', showPageNumbers: false });
+      await pdfGen.generatePdf(escapedPipeFixture, tempPdf);
+      assert.ok(fs.existsSync(tempPdf), 'PDF file was not created');
+
+      const nodeRequire = createRequire(__filename);
+      const originalLog = console.log;
+      console.log = (...args: unknown[]) => {
+        const message = args.map(arg => String(arg)).join(' ');
+        if (message.startsWith('Warning: Cannot polyfill')) return;
+        originalLog.apply(console, args);
+      };
+      let pdfjs: {
+        getDocument: (params: { data: Uint8Array; disableWorker: boolean }) => {
+          promise: Promise<{
+            numPages: number;
+            getPage: (pageNumber: number) => Promise<{
+              getTextContent: () => Promise<{ items: Array<{ str?: string }> }>;
+            }>;
+          }>;
+        };
+      };
+      try {
+        pdfjs = nodeRequire('pdfjs-dist/legacy/build/pdf.js');
+      } finally {
+        console.log = originalLog;
+      }
+      const data = new Uint8Array(fs.readFileSync(tempPdf));
+      const doc = await pdfjs.getDocument({ data, disableWorker: true }).promise;
+      let text = '';
+      for (let pageNumber = 1; pageNumber <= doc.numPages; pageNumber++) {
+        const page = await doc.getPage(pageNumber);
+        const content = await page.getTextContent();
+        text += content.items.map(item => item.str || '').join('');
+      }
+
+      assert.ok(text.includes('left | right and a | b'), `PDF cell text missing literal pipes: ${text}`);
+      assert.ok(text.includes(codeSample), `PDF code block text missing: ${text}`);
+      assert.ok(text.includes('return pattern;'), `PDF code block lost a following line: ${text}`);
+      const tableAt = text.indexOf('Rendered cell');
+      const codeAt = text.indexOf(codeSample);
+      assert.ok(tableAt !== -1 && codeAt > tableAt, 'PDF code block was not after the table');
+    } finally {
+      try {
+        if (fs.existsSync(tempPdf)) fs.unlinkSync(tempPdf);
+      } catch (_) {}
+    }
   });
 
   console.log(`\n========================================`);
