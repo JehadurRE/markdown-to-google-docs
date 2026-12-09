@@ -5,6 +5,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { ConverterOptions, FootnoteItem, FrontmatterData, ThemeColors, TocItem } from './types';
 import { getTheme } from './themes';
+import { escapePipesInsideCodeSpans } from './tableCells';
 
 // Syntax highlighting inline style mappings
 // Ensures colors are preserved when importing or pasting into Google Docs
@@ -245,7 +246,7 @@ export class MarkdownParser {
   }
 
   private preprocessMarkdown(markdown: string): string {
-    let result = markdown;
+    let result = this.protectTableCodeSpanPipes(markdown);
 
     // A. Manual Table of Contents tag ([TOC], [[toc]], [toc])
     if (/^[ \t]*(\[TOC\]|\[\[toc\]\]|\[toc\])[ \t]*$/im.test(result)) {
@@ -384,6 +385,69 @@ export class MarkdownParser {
     }
 
     return result;
+  }
+
+  /**
+   * markdown-it splits table rows on every unescaped "|", including a pipe
+   * inside inline code (`a | b`). Escape those pipes on table rows only so
+   * the cell stays whole. Fenced blocks are left untouched.
+   */
+  private protectTableCodeSpanPipes(markdown: string): string {
+    const lines = markdown.split(/\r?\n/);
+    const result: string[] = [];
+    let fenceMarker: '`' | '~' | null = null;
+
+    const isDelimiter = (line: string): boolean => {
+      const trimmed = line.trim();
+      if (!trimmed.includes('|') || !trimmed.includes('-')) return false;
+      if (!/^[\s|:-]+$/.test(trimmed)) return false;
+      const cells = trimmed.split('|').map(cell => cell.trim()).filter(cell => cell.length > 0);
+      return cells.length > 0 && cells.every(cell => /^:?-+:?$/.test(cell));
+    };
+
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      const trimmed = line.trim();
+      const opener = trimmed.match(/^(```+|~~~+)/);
+
+      if (!fenceMarker && opener) {
+        fenceMarker = opener[1][0] as '`' | '~';
+        result.push(line);
+        continue;
+      }
+      if (fenceMarker) {
+        const closer = fenceMarker === '`' ? /^```+/ : /^~~~+/;
+        if (closer.test(trimmed)) {
+          fenceMarker = null;
+        }
+        result.push(line);
+        continue;
+      }
+
+      if (i + 1 < lines.length && line.includes('|') && isDelimiter(lines[i + 1])) {
+        result.push(escapePipesInsideCodeSpans(line));
+        result.push(lines[i + 1]);
+        i += 2;
+        while (i < lines.length) {
+          const row = lines[i];
+          const rowTrim = row.trim();
+          if (!rowTrim || /^(```+|~~~+)/.test(rowTrim) || !row.includes('|')) {
+            break;
+          }
+          if (/^(#{1,6}\s|>|(-{3,}|\*{3,}|_{3,})\s*$)/.test(rowTrim)) {
+            break;
+          }
+          result.push(escapePipesInsideCodeSpans(row));
+          i++;
+        }
+        i--;
+        continue;
+      }
+
+      result.push(line);
+    }
+
+    return result.join('\n');
   }
 
   private resolveLocalImages(markdown: string, baseDir: string): string {
